@@ -14126,6 +14126,18 @@ bool kvm_arch_supports_gmem_init_shared(struct kvm *kvm)
 	return !kvm_arch_has_private_mem(kvm);
 }
 
+/*
+ * A TD can never observe what the host left in a private page:
+ * TDH.MEM.PAGE.ADD overwrites the page with the source page, and a page added
+ * with TDH.MEM.PAGE.AUG is inaccessible until TDG.MEM.PAGE.ACCEPT has zeroed
+ * it with the TD's private key.  Zeroing it in guest_memfd as well is wasted
+ * work.
+ */
+bool kvm_arch_gmem_skip_zeroing(struct kvm *kvm)
+{
+	return kvm->arch.vm_type == KVM_X86_TDX_VM;
+}
+
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_PREPARE
 int kvm_arch_gmem_prepare(struct kvm *kvm, gfn_t gfn, kvm_pfn_t pfn, int max_order)
 {

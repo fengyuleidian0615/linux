@@ -578,6 +578,11 @@ bool __weak kvm_arch_supports_gmem_init_shared(struct kvm *kvm)
 	return true;
 }
 
+bool __weak kvm_arch_gmem_skip_zeroing(struct kvm *kvm)
+{
+	return false;
+}
+
 static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
 {
 	static const char *name = "[kvm-gmem]";
@@ -825,7 +830,17 @@ int kvm_gmem_get_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
 
-	if (!folio_test_uptodate(folio)) {
+	/*
+	 * Skip zeroing if the architecture guarantees that the guest can't
+	 * observe the current content of the page.  This is limited to files
+	 * that can't be mapped by userspace: such files only ever back private
+	 * faults, whereas a mmap()-able file can also back shared faults and
+	 * user mappings, which do need zeroed pages.  The folio is left
+	 * !uptodate, i.e. it is never advertised as having been zeroed.
+	 */
+	if (!folio_test_uptodate(folio) &&
+	    (kvm_gmem_supports_mmap(file_inode(file)) ||
+	     !kvm_arch_gmem_skip_zeroing(kvm))) {
 		kvm_gmem_clear_folio(folio);
 		folio_mark_uptodate(folio);
 	}
