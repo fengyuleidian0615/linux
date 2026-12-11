@@ -7,6 +7,7 @@
 #include <linux/mempolicy.h>
 #include <linux/pseudo_fs.h>
 #include <linux/pagemap.h>
+#include <linux/pgtable.h>
 
 #include "kvm_mm.h"
 
@@ -58,6 +59,22 @@ static inline kvm_pfn_t folio_file_pfn(struct folio *folio, pgoff_t index)
 static pgoff_t kvm_gmem_get_index(struct kvm_memory_slot *slot, gfn_t gfn)
 {
 	return gfn - slot->base_gfn + slot->gmem.pgoff;
+}
+
+static pgoff_t kvm_gmem_align_index(pgoff_t index)
+{
+	if (!IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE))
+		return index;
+
+	return round_down(index, 1UL << PMD_ORDER);
+}
+
+static void kvm_gmem_clear_folio(struct folio *folio)
+{
+	unsigned long i;
+
+	for (i = 0; i < folio_nr_pages(folio); i++)
+		clear_highpage(folio_page(folio, i));
 }
 
 static int __kvm_gmem_prepare_folio(struct kvm *kvm, struct kvm_memory_slot *slot,
@@ -119,32 +136,47 @@ static int kvm_gmem_prepare_folio(struct kvm *kvm, struct kvm_memory_slot *slot,
  */
 static struct folio *kvm_gmem_get_folio(struct inode *inode, pgoff_t index)
 {
-	/* TODO: Support huge pages. */
+	struct address_space *mapping = inode->i_mapping;
+	pgoff_t aligned = kvm_gmem_align_index(index);
 	struct mempolicy *policy;
 	struct folio *folio;
 
 	/*
-	 * Fast-path: See if folio is already present in mapping to avoid
-	 * policy_lookup.
+	 * Fast-path: a folio of any size that covers @index is found by
+	 * looking up @index itself, so every 4K page of an already allocated
+	 * large folio is served here without a policy lookup.
 	 */
-	folio = filemap_lock_folio(inode->i_mapping, index);
+	folio = filemap_lock_folio(mapping, index);
 	if (!IS_ERR(folio))
 		return folio;
 
 	policy = mpol_shared_policy_lookup(&GMEM_I(inode)->policy, index);
-	folio = __filemap_get_folio_mpol(inode->i_mapping, index,
-					 FGP_LOCK | FGP_CREAT,
-					 mapping_gfp_mask(inode->i_mapping), policy);
-	mpol_cond_put(policy);
 
 	/*
-	 * External interfaces like kvm_gmem_get_pfn() support dealing
-	 * with hugepages to a degree, but internally, guest_memfd currently
-	 * assumes that all folios are order-0 and handling would need
-	 * to be updated for anything otherwise (e.g. page-clearing
-	 * operations).
+	 * Prefer a single PMD-sized folio for the whole PMD-aligned range, as
+	 * long as the range lies within the file.  The page cache may hand
+	 * back a smaller folio (allocation failure, or smaller folios already
+	 * present in the range); use it only if it actually covers @index.
 	 */
-	WARN_ON_ONCE(!IS_ERR(folio) && folio_order(folio));
+	if (IS_ENABLED(CONFIG_TRANSPARENT_HUGEPAGE) &&
+	    ((loff_t)(aligned + (1UL << PMD_ORDER)) << PAGE_SHIFT) <= i_size_read(inode)) {
+		folio = __filemap_get_folio_mpol(mapping, aligned,
+						 FGP_LOCK | FGP_CREAT |
+						 fgf_set_order(PAGE_SIZE << PMD_ORDER),
+						 mapping_gfp_mask(mapping), policy);
+		if (!IS_ERR(folio)) {
+			if (folio_contains(folio, index))
+				goto out;
+
+			folio_unlock(folio);
+			folio_put(folio);
+		}
+	}
+
+	folio = __filemap_get_folio_mpol(mapping, index, FGP_LOCK | FGP_CREAT,
+					 mapping_gfp_mask(mapping), policy);
+out:
+	mpol_cond_put(policy);
 
 	return folio;
 }
@@ -408,23 +440,12 @@ static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
 		return vmf_error(PTR_ERR(folio));
 	}
 
-	if (WARN_ON_ONCE(folio_test_large(folio))) {
-		ret = VM_FAULT_SIGBUS;
-		goto out_folio;
-	}
-
 	if (!folio_test_uptodate(folio)) {
-		clear_highpage(folio_page(folio, 0));
+		kvm_gmem_clear_folio(folio);
 		folio_mark_uptodate(folio);
 	}
 
 	vmf->page = folio_file_page(folio, vmf->pgoff);
-
-out_folio:
-	if (ret != VM_FAULT_LOCKED) {
-		folio_unlock(folio);
-		folio_put(folio);
-	}
 
 	return ret;
 }
@@ -592,6 +613,7 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags)
 	inode->i_mode |= S_IFREG;
 	inode->i_size = size;
 	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
+	mapping_set_folio_order_range(inode->i_mapping, 0, PMD_ORDER);
 	mapping_set_inaccessible(inode->i_mapping);
 	/* Unmovable mappings are supposed to be marked unevictable as well. */
 	WARN_ON_ONCE(!mapping_unevictable(inode->i_mapping));
@@ -782,7 +804,7 @@ static struct folio *__kvm_gmem_get_pfn(struct file *file,
 
 	*pfn = folio_file_pfn(folio, index);
 	if (max_order)
-		*max_order = 0;
+		*max_order = folio_order(folio);
 
 	return folio;
 }
@@ -804,7 +826,7 @@ int kvm_gmem_get_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 		return PTR_ERR(folio);
 
 	if (!folio_test_uptodate(folio)) {
-		clear_highpage(folio_page(folio, 0));
+		kvm_gmem_clear_folio(folio);
 		folio_mark_uptodate(folio);
 	}
 
@@ -840,6 +862,17 @@ static long __kvm_gmem_populate(struct kvm *kvm, struct kvm_memory_slot *slot,
 		goto out_unlock;
 	}
 
+	/*
+	 * The up-to-date flag is per folio, and a large folio is only partly
+	 * covered by this populate.  Zero the whole folio before marking it
+	 * up-to-date so that the pages that are not populated never expose
+	 * stale host data when they are faulted in later.
+	 */
+	if (!folio_test_uptodate(folio)) {
+		kvm_gmem_clear_folio(folio);
+		folio_mark_uptodate(folio);
+	}
+
 	folio_unlock(folio);
 
 	if (!kvm_range_has_memory_attributes(kvm, gfn, gfn + 1,
@@ -850,8 +883,6 @@ static long __kvm_gmem_populate(struct kvm *kvm, struct kvm_memory_slot *slot,
 	}
 
 	ret = post_populate(kvm, gfn, pfn, src_page, opaque);
-	if (!ret)
-		folio_mark_uptodate(folio);
 
 out_put_folio:
 	folio_put(folio);
